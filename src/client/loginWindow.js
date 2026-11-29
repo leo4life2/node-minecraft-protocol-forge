@@ -145,6 +145,17 @@ function noteQuery (client, packet) {
   return entry
 }
 
+// The reserve budgets work when a request arrives. An outstanding request
+// can still send its verdict or its expiry decline while the login is live.
+function canWriteFabricReply (client, params, context) {
+  const { entry } = context
+  if (entry && (entry !== latestEntry(client, params.messageId) || (entry.outcome && openEntry(client, params.messageId)))) {
+    noteRefused(client, params, context, 'late reply for a previous request with the same id')
+    return false
+  }
+  return true
+}
+
 /** True when a ledger is installed on the client (the boundary fails open without one). */
 function installed (client) { return !!ledgerOf(client) }
 
@@ -377,7 +388,9 @@ function expire (client, e) {
     // CommonJS cycle and hand one side a half-initialised exports object.
     // By the time expire() runs both modules are fully loaded.
     const { writeLoginReplyNow } = require('./loginReplyBoundary')
-    writeLoginReplyNow(client, { messageId: e.messageId }, { channel, kind: 'budget decline (login-window)', budget: true, entry: e })
+    const params = { messageId: e.messageId }
+    const context = { channel, kind: 'budget decline (login-window)', budget: true, entry: e }
+    if (!e.fabric || canWriteFabricReply(client, params, context)) writeLoginReplyNow(client, params, context)
   } else {
     const message = `Cannot answer the modded login check on channel "${channel}" inside the server's login window: ${derivation}; ` +
       `the query has waited ${waitedMs} ms of its ${e.budgetMs} ms budget and the server's ${w.ticks}-tick window closes in ${remainingMs} ms. ` +
@@ -467,6 +480,7 @@ module.exports = {
   installLoginWindow,
   installed,
   noteQuery,
+  canWriteFabricReply,
   openEntry,
   latestEntry,
   noteInnerChannel,
