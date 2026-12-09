@@ -137,6 +137,179 @@ function validateStructure (nodes, rootIndex) {
   return null
 }
 
+function treeReceipt (bodyBytes) {
+  return {
+    nodes_declared: null,
+    nodes_read: 0,
+    bytes_total: bodyBytes,
+    bytes_unconsumed: bodyBytes,
+    unknown_parser_ids: [],
+    extended_parser_ids: [],
+    parsers_seen: {},
+    root_index: null,
+    structure: null,
+    error: null
+  }
+}
+
+// A tree that is read on the 26.4 road reaches minecraft-protocol's chat.js. Its
+// validator peels the nodes pass by pass (one pass for each link of the longest
+// child path and of the longest redirect chain) and its walk then follows the
+// children from the root with no memory of the nodes it has seen. These bounds
+// keep that work small whatever the frame. A real server's tree is far below
+// them (41 nodes: 4 high, a redirect chain of 1, 41 walk steps).
+const COMMAND_TREE_BOUNDS = Object.freeze({ height: 256, redirectChain: 256, walkSteps: 1000000 })
+
+// One linear pass over the decoded nodes, a peel from the leaves up, which is
+// the way validateStructure and the wire's validator peel:
+//   height         the child links on the longest child path
+//   redirectChain  the hops on the longest redirect chain
+//   walkSteps      the node visits of a walk without memory from the root's
+//                  children: the sum, over the nodes, of the child paths that
+//                  lead from the root to each
+// Each count stops at its bound plus one, so the pass cannot grow with the
+// numbers it counts. A node on a cycle, or one that leads into a cycle, is
+// never peeled: ordered says whether every node was, and the height and the
+// chain are those of the nodes that were, which is what the validators' own
+// peels have to work through before they find the cycle. An index out of
+// range gives null: validateStructure names that fault.
+function measureCommandTree (nodes, rootIndex, bounds = COMMAND_TREE_BOUNDS) {
+  const count = Array.isArray(nodes) ? nodes.length : 0
+  const inRange = (i) => Number.isInteger(i) && i >= 0 && i < count
+  if (!inRange(rootIndex)) return null
+  const parentStart = new Int32Array(count + 1)
+  const sourceStart = new Int32Array(count + 1)
+  for (const node of nodes) {
+    if (!node || !Array.isArray(node.children)) return null
+    for (const child of node.children) {
+      if (!inRange(child)) return null
+      parentStart[child + 1]++
+    }
+    if (node.redirectNode !== undefined) {
+      if (!inRange(node.redirectNode)) return null
+      sourceStart[node.redirectNode + 1]++
+    }
+  }
+  for (let i = 0; i < count; i++) {
+    parentStart[i + 1] += parentStart[i]
+    sourceStart[i + 1] += sourceStart[i]
+  }
+  // parents: one entry for each child link that points at a node; sources: the nodes that redirect to it
+  const parents = new Int32Array(parentStart[count])
+  const sources = new Int32Array(sourceStart[count])
+  const parentNext = parentStart.slice(0, count)
+  const sourceNext = sourceStart.slice(0, count)
+  const open = new Int32Array(count)
+  for (let i = 0; i < count; i++) {
+    open[i] = nodes[i].children.length
+    for (const child of nodes[i].children) parents[parentNext[child]++] = i
+    if (nodes[i].redirectNode !== undefined) sources[sourceNext[nodes[i].redirectNode]++] = i
+  }
+
+  const below = new Int32Array(count)
+  const steps = new Int32Array(count)
+  let height = 0
+  let queue = []
+  for (let i = 0; i < count; i++) if (open[i] === 0) queue.push(i)
+  for (let next = 0; next < queue.length; next++) {
+    const index = queue[next]
+    if (below[index] > height) height = below[index]
+    for (let at = parentStart[index]; at < parentStart[index + 1]; at++) {
+      const parent = parents[at]
+      below[parent] = Math.max(below[parent], Math.min(below[index] + 1, bounds.height + 1))
+      steps[parent] = Math.min(steps[parent] + 1 + steps[index], bounds.walkSteps + 1)
+      if (--open[parent] === 0) queue.push(parent)
+    }
+  }
+  let ordered = queue.length === count
+
+  const hops = new Int32Array(count)
+  let redirectChain = 0
+  queue = []
+  for (let i = 0; i < count; i++) if (nodes[i].redirectNode === undefined) queue.push(i)
+  for (let next = 0; next < queue.length; next++) {
+    const index = queue[next]
+    if (hops[index] > redirectChain) redirectChain = hops[index]
+    for (let at = sourceStart[index]; at < sourceStart[index + 1]; at++) {
+      hops[sources[at]] = Math.min(hops[index] + 1, bounds.redirectChain + 1)
+      queue.push(sources[at])
+    }
+  }
+  if (queue.length < count) ordered = false
+  return { height, redirectChain, walkSteps: steps[rootIndex], ordered }
+}
+
+// The steps are judged only on a tree that was ordered whole: one with a
+// cycle is never read, and validateStructure names it.
+function overCommandTreeBound (measure, bounds = COMMAND_TREE_BOUNDS) {
+  if (!measure) return null
+  if (measure.height > bounds.height) return 'too-tall'
+  if (measure.redirectChain > bounds.redirectChain) return 'redirect-chain-too-long'
+  if (measure.ordered && measure.walkSteps > bounds.walkSteps) return 'too-many-walk-steps'
+  return null
+}
+
+// The play reader owns the negotiated argument and suggestion registries.
+// Its size includes the packet id. Receipts count bytes in the body only.
+function readNativeCommandTree (frame, idSize, deserializer) {
+  const receipt = treeReceipt(frame.length - idSize)
+  try {
+    const count = readVarInt(frame, idSize)
+    receipt.nodes_declared = count.value
+    receipt.bytes_unconsumed -= count.size
+    // The tolerant wrapper can pad metadata.size or signal a play-table mismatch
+    // before login. Only the underlying codec reports what this tree consumed.
+    const { data, metadata } = deserializer.proto.parsePacketBuffer(deserializer.mainType, frame)
+    if (data.name !== 'declare_commands') throw new Error('expected declare_commands')
+    const { nodes, rootIndex } = data.params
+    receipt.nodes_read = nodes.length
+    receipt.root_index = rootIndex
+    receipt.bytes_unconsumed = frame.length - metadata.size
+    for (const node of nodes) {
+      const parser = node.extraNodeData?.parser
+      if (parser !== undefined) receipt.parsers_seen[parser] = (receipt.parsers_seen[parser] || 0) + 1
+    }
+    if (receipt.nodes_read !== receipt.nodes_declared) throw new Error('command node count mismatch')
+    // Measured before validateStructure: its own peel takes one pass for each
+    // link of a chain. A frame with bytes left over never reaches it.
+    if (receipt.bytes_unconsumed === 0) {
+      const over = overCommandTreeBound(measureCommandTree(nodes, rootIndex))
+      if (over) {
+        receipt.structure = over
+        return { ok: false, packet: null, receipt }
+      }
+    }
+    const tree = checkedTree(data.params, receipt)
+    if (tree.ok && nodes[rootIndex].flags.command_node_type !== 0) {
+      receipt.structure = `root-not-root:${rootIndex}`
+      return { ok: false, packet: null, receipt }
+    }
+    // The verdict is the wire reader's own rule, asked about the very object the
+    // boundary hands on: a tree that reader lists nothing for is not "read".
+    if (tree.ok && !require('minecraft-protocol/src/client/parseCommandLine').snapshotList(tree.packet)) {
+      receipt.structure = 'no-command-list'
+      return { ok: false, packet: null, receipt }
+    }
+    return tree
+  } catch (err) {
+    receipt.error = readFailure(err)
+    return { ok: false, packet: null, receipt }
+  }
+}
+
+function readFailure (err) {
+  return `read-failed: ${err && err.message ? err.message.split('\n')[0].slice(0, 160) : String(err)}`
+}
+
+function checkedTree (packet, receipt) {
+  if (receipt.unknown_parser_ids.length || receipt.bytes_unconsumed !== 0) {
+    return { ok: false, packet: null, receipt }
+  }
+  receipt.structure = validateStructure(packet.nodes, packet.rootIndex)
+  if (receipt.structure) return { ok: false, packet: null, receipt }
+  return { ok: true, packet, receipt }
+}
+
 /**
  * Parse a declare_commands packet BODY (the frame after its packet id) with
  * exact byte accounting. Never throws: the receipt says what was read.
@@ -147,18 +320,7 @@ function validateStructure (nodes, rootIndex) {
  * @returns {{ ok: boolean, packet: object|null, receipt: object }}
  */
 function parseCommandTree (body, version, extension) {
-  const receipt = {
-    nodes_declared: null,
-    nodes_read: 0,
-    bytes_total: body.length,
-    bytes_unconsumed: body.length,
-    unknown_parser_ids: [],
-    extended_parser_ids: [],
-    parsers_seen: {},
-    root_index: null,
-    structure: null,
-    error: null
-  }
+  const receipt = treeReceipt(body.length)
   const known = new Map()
   for (const p of (extension && extension.parsers) || []) if (Number.isInteger(p.id)) known.set(p.id, p.name)
   let proto
@@ -192,17 +354,12 @@ function parseCommandTree (body, version, extension) {
     const root = readVarInt(body, offset); offset += root.size
     receipt.root_index = root.value
   } catch (err) {
-    receipt.error = `read-failed: ${err && err.message ? err.message.split('\n')[0].slice(0, 160) : String(err)}`
+    receipt.error = readFailure(err)
     receipt.bytes_unconsumed = body.length - offset
     return { ok: false, packet: null, receipt }
   }
   receipt.bytes_unconsumed = body.length - offset
-  if (receipt.unknown_parser_ids.length || receipt.bytes_unconsumed !== 0) {
-    return { ok: false, packet: null, receipt }
-  }
-  receipt.structure = validateStructure(nodes, receipt.root_index)
-  if (receipt.structure) return { ok: false, packet: null, receipt }
-  return { ok: true, packet: { nodes, rootIndex: receipt.root_index }, receipt }
+  return checkedTree({ nodes, rootIndex: receipt.root_index }, receipt)
 }
 
-module.exports = { parseCommandTree, compileReader, extendCommandNode, vanillaParserTable, locateArgumentSchema, validateStructure, readVarInt }
+module.exports = { parseCommandTree, readNativeCommandTree, measureCommandTree, COMMAND_TREE_BOUNDS, compileReader, extendCommandNode, vanillaParserTable, locateArgumentSchema, validateStructure, readVarInt }

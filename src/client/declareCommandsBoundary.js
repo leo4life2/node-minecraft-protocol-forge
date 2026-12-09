@@ -1,7 +1,7 @@
 'use strict'
 
 const debug = require('debug')('minecraft-protocol-forge')
-const { parseCommandTree, readVarInt } = require('./commandTreeParser')
+const { parseCommandTree, readNativeCommandTree, readVarInt } = require('./commandTreeParser')
 
 // HF45 — the declare_commands boundary, one for EVERY MinePal connection
 // (vanilla, Fabric, Forge, NeoForge). It sits on the play deserializer in
@@ -81,20 +81,23 @@ function wrap (client, state, log, holdMs) {
   // version at creation and the real one only after the status ping
   // (1.21.1: declare_commands is 0x11, on 26.2 it is 0x10 — the install-time
   // id let the 1.21.1 rig's tree walk straight past the boundary).
-  state.version = client.version
+  const version = client.version
+  state.version = version
   state.packetId = null
   try { state.packetId = declareCommandsId(client.version) } catch (err) { debug(`declare_commands id unresolved for ${client.version}: ${err.message}`) }
   if (state.packetId === null) { state.unresolved = (state.unresolved || 0) + 1; state.installed = false; return }
   state.installed = true
   des._hf45CommandTree = true
   const parse = des.parsePacketBuffer.bind(des)
+  const usesNativeArguments = version === '26.4'
 
   const finish = (buffer, hold) => {
     const idSize = readVarInt(buffer, 0).size
-    const body = buffer.subarray(idSize)
     const table = client.minepalCommandArgumentTypes || null
     const extension = table && table.extension ? table.extension : null
-    const res = parseCommandTree(body, client.version, extension)
+    const res = usesNativeArguments
+      ? readNativeCommandTree(buffer, idSize, des)
+      : parseCommandTree(buffer.subarray(idSize), version, extension)
     const receipt = {
       ...res.receipt,
       frame_bytes: buffer.length,
@@ -108,9 +111,10 @@ function wrap (client, state, log, holdMs) {
       client.minepalCommandTree = { parsed: true, dropped: false, ...receipt }
       state.parsed += 1
       if (state.parsed === 1 || receipt.extended_parser_ids.length) {
+        const baseTable = usesNativeArguments ? ' (connection argument registry)' : ' (vanilla parser table only)'
         const derivedNote = receipt.extended_parser_ids.length
           ? ` using ${receipt.extended_parser_ids.length} derived parser id(s) [${receipt.extended_parser_ids.map((id) => `${id}=${(extension.parsers.find((p) => p.id === id) || {}).name}`).join(' ')}]`
-          : ' (vanilla parser table only)'
+          : baseTable
         log(`[command-tree] declare_commands parsed: ${receipt.nodes_read}/${receipt.nodes_declared} nodes, ${receipt.bytes_total} bytes fully consumed, root ${receipt.root_index}${derivedNote}${holdNote}`)
       }
       return { data: { name: 'declare_commands', params: res.packet }, metadata: { size: buffer.length }, buffer, fullBuffer: buffer }

@@ -4,11 +4,11 @@
   "fabricIndex": {
     "url": "https://maven.fabricmc.net/net/fabricmc/intermediary/maven-metadata.xml",
     "sha256": "bdf78bb897a3bc87637c082645fdf2447f4c440448c62fc9ba0d078379461b59",
-    "fetched": "2026-10-25"
+    "fetched": "2026-12-09"
   },
   "mojangManifest": {
     "url": "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
-    "fetched": "2026-10-25"
+    "fetched": "2026-12-09"
   },
   "versions": {
     "0.30c": {
@@ -789,6 +789,18 @@
     "26.3": {
       "verdict": "no-fabric",
       "checked": "2026-10-25"
+    },
+    "26.4": {
+      "verdict": "no-fabric",
+      "checked": "2026-12-09"
+    },
+    "26.4-pre-2": {
+      "verdict": "no-fabric",
+      "checked": "2026-12-09"
+    },
+    "26.4-rc-1": {
+      "verdict": "no-fabric",
+      "checked": "2026-12-09"
     }
   }
 }

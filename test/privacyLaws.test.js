@@ -358,7 +358,9 @@ describe('PRIVACY LAW 3 - purpose-limited (no backend/telemetry deps)', function
         // HF112: the runtime-name column of the packet-body table (GENERATED data, a local JSON: no network, no path, no host)
         './data/packetBodyRuntimeNames.json',
         // HF113: the per-line NeoForge built-in columns + the launcher library layout table (GENERATED / cited data, local JSON: no network, no path, no host)
-        './data/neoForgeBuiltins.json', './data/launcherLibraryLayouts.json'])
+        './data/neoForgeBuiltins.json', './data/launcherLibraryLayouts.json',
+        // the 26.4 command-tree verdict asks the wire reader's own rule, snapshotList: a pure function in a file with no requires (no I/O, no network)
+        'minecraft-protocol/src/client/parseCommandLine'])
       for (const r of requires) {
         assert.ok(allowed.has(r), `${mod} requires '${r}', which is not an allowed local-parsing dependency`)
       }
