@@ -89,7 +89,7 @@ function wrap (client, state, log, holdMs) {
   state.installed = true
   des._hf45CommandTree = true
   const parse = des.parsePacketBuffer.bind(des)
-  const usesNativeArguments = version === '26.4'
+  const usesNativeArguments = version === '26.4' || version === '26.4.1'
 
   const finish = (buffer, hold) => {
     const idSize = readVarInt(buffer, 0).size

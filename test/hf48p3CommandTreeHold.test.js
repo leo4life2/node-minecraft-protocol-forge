@@ -364,6 +364,20 @@ describe('the play command tree on Minecraft 26.4', function () {
   const frameOf = (nodes, rootIndex = 0) => Buffer.from([0x11, ...varint(nodes.length), ...nodes.flat(), ...varint(rootIndex)])
   const carried = { arguments: { 'minecraft:message': 5 }, suggestions: { 'minecraft:ask_server': 3 } }
 
+  it('uses only the current connection’s argument and suggestion registries on 26.4.1', () => {
+    const id = require('../src/client/declareCommandsBoundary').declareCommandsId('26.4.1')
+    assert.ok(Number.isInteger(id))
+    const frame = Buffer.from([...varint(id), ...argument.subarray(1)])
+    const client = enterPlay('26.4.1', registries)
+    const other = enterPlay('26.4.1', { arguments: {}, suggestions: {} })
+    const out = readCommandTree(client, frame)
+    const data = out.data.params.nodes[1].extraNodeData
+    assert.strictEqual(data.parser, 'minecraft:integer')
+    assert.deepStrictEqual(data.suggestionType, { type: 'minecraft:literal', literals: ['a', 'b'] })
+    assert.strictEqual(client.minepalCommandTree.bytes_unconsumed, 0)
+    assert.strictEqual(other.deserializer.parsePacketBuffer(frame).data.name, 'declare_commands_dropped')
+  })
+
   // A dropped tree costs the existing receipt, delivered once, and never the connection.
   function dropOf (client, frame) {
     const drops = []
